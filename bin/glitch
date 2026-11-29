@@ -36,6 +36,8 @@ CARD="$RT/card"
 . "$GLITCH_HOME/config/glitch.conf"
 # shellcheck source=/dev/null
 [[ -f $USER_CONF/glitch.conf ]] && . "$USER_CONF/glitch.conf"
+[[ $DESK_APPROVE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || DESK_APPROVE_TIMEOUT=120
+[[ $PORTAL_APPROVE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || PORTAL_APPROVE_TIMEOUT=300
 export GLITCH_BEEP_VOLUME="${BEEP_VOLUME:-2.0}" MIND JEV_MODEL OPENAI_DECIDE_MODEL GLITCH_MIND_SOCK="$RT/mind.sock"
 
 case "${1:-}" in
@@ -196,7 +198,7 @@ clip_sent() {
   # The sample rate is at byte 24 of the 44-byte WAV header; cue and Piper write 16-bit mono.
   CLIP_MS=$((($(stat -c %s "$PH/clips/$2") - 44) * 500 / $(od -An -j24 -N4 -tu4 "$PH/clips/$2")))
   phone_send "$(jq -cn --arg id "$2" --arg kind "$1" --argjson ms "$CLIP_MS" --arg env "${3:-}" --arg with "${4:-}" \
-    --arg lead "${5:-0}" --arg approve "${APPROVE_ID:-}" 'def opt: if . == "" then null else . end;
+    --arg lead "${5:-0}" --arg approve "$([[ $1 == ask ]] && echo "${APPROVE_ID:-}")" 'def opt: if . == "" then null else . end;
     {type:"clip", id:$id, kind:$kind, ms:$ms, env:($env | opt), with:($with | opt),
      delay:(if $with == "" then 0 else $lead | tonumber * 1000 | round end), approve:($approve | opt)}')"
 }
@@ -258,7 +260,7 @@ voice_prompt() {
 cue() {
   [[ $BEEPS == 1 && -x $PY && ${REACTION:-null} != null ]] || return 0
   if [[ $PORTAL == phone ]]; then
-    local id="${EPOCHREALTIME/./}-cue.wav"
+    local id="${EPOCHREALTIME//[!0-9]/}-cue.wav"
     "$PY" -I "$CUE" --out "$PH/clips/$id" "$@" "$REACTION" </dev/null >/dev/null 2>>"$RT/glitch.log" 8>&- 9>&- && clip_sent cue "$id"
     return 0
   fi
@@ -301,7 +303,7 @@ play() {
   [[ -s $1 ]] || return 0
   if [[ $PORTAL == phone ]]; then
     local name=${1##*/} id end
-    id="${EPOCHREALTIME/./}-${name%%.*}.wav"
+    id="${EPOCHREALTIME//[!0-9]/}-${name%%.*}.wav"
     cp "$1" "$PH/clips/$id" && clip_sent "${name%%.*}" "$id" "$(cat "${1%.wav}.env" 2>/dev/null)" "${2:-}" "${3:-}" || return 0
     clock
     end=$((CLOCK + (CLIP_MS + 2000) / 10))
@@ -475,7 +477,7 @@ mutter_once() {
   speech_render "$zh"
   [[ -s $RT/mutter.wav ]] && working || return 1
   if [[ $PORTAL == phone ]]; then
-    id="${EPOCHREALTIME/./}-mutter.wav"
+    id="${EPOCHREALTIME//[!0-9]/}-mutter.wav"
     cp "$RT/mutter.wav" "$PH/clips/$id" || return 1
     ruby=$(cat "$RT/mutter.ruby" 2>/dev/null)
     event=$(jq -c --arg id "$id" --argjson ruby "${ruby:-[]}" '{type:"trace", kind:"zh", text:.en, zh, ruby:$ruby, clip:$id}' "$RT/mutter.json") || return 1
@@ -520,7 +522,7 @@ adapter_claude() {
   local sid=${1:-} args
   # Nothing can answer a permission prompt in -p mode, so the hook sends each
   # one to `glitch _approve`.
-  local hook wait=75
+  local hook wait=$((DESK_APPROVE_TIMEOUT + 25))
   [[ $PORTAL == phone ]] && wait=$((PORTAL_APPROVE_TIMEOUT + 15))
   hook=$(jq -cn --arg cmd "$(printf '%q _approve' "$GLITCH_HOME/bin/glitch")" --argjson wait "$wait" \
     '{hooks: {PermissionRequest: [{matcher: "*", hooks: [{type: "command", command: $cmd, timeout: $wait}]}]}}')
@@ -672,7 +674,7 @@ cmd_toggle() {
     log "key ignored: busy"
     return
   fi
-  now=${EPOCHREALTIME/./}
+  now=${EPOCHREALTIME//[!0-9]/}
   last=$(cat "$RT/last-key" 2>/dev/null || echo 0)
   printf '%s' "$now" >"$RT/last-key"
   if ((now - last < 300000)); then
@@ -698,7 +700,7 @@ cmd_start() {
     return
   fi
   [[ ${1:-} == --new ]] && touch "$RT/force-new"
-  stamp=${EPOCHREALTIME/./}
+  stamp=${EPOCHREALTIME//[!0-9]/}
   printf '%s' "$stamp" >"$RT/recording"
   stop_mutter
   voxtype record start --file="$RT/utterance.txt" --no-osd 2>>"$RT/glitch.log"
@@ -715,7 +717,7 @@ cmd_stop() {
   mv "$RT/recording" "$RT/recording.$$" 2>/dev/null || return 0
   started=$(cat "$RT/recording.$$")
   rm -f "$RT/recording.$$"
-  if ((${EPOCHREALTIME/./} - started < 400000)); then
+  if ((${EPOCHREALTIME//[!0-9]/} - started < 400000)); then
     voxtype record cancel >/dev/null 2>&1
     rm -f "$RT/force-new"
     set_state idle "slip"
@@ -729,7 +731,7 @@ cmd_stop() {
   text=$(tr '\n' ' ' 2>/dev/null <"$RT/utterance.txt" | sed 's/^ *//;s/ *$//')
   rm -f "$RT/utterance.txt"
   log "stop rc=$rc out=$out text=$text"
-  speech=$(speech_stats $(((${EPOCHREALTIME/./} - started) / 1000)) "$text")
+  speech=$(speech_stats $(((${EPOCHREALTIME//[!0-9]/} - started) / 1000)) "$text")
   local fresh=false
   [[ -e $RT/force-new ]] && fresh=true
   rm -f "$RT/force-new"
@@ -1027,13 +1029,11 @@ def laid($n):
     and ($i.command | vis == . and test("\\S") and (test("[\n\t]|\\s\\s|^\\s|\\s$") | not)))
 '
 
-# The menu elides a row past its width and has no scrollbar. DESK_COLS columns must fit
-# --width 760 in the menu font. A space shows as ·. Any other character outside the measured
-# narrow and wide sets shows as \u{HEX}: a fallback font can draw one far wider, right-to-left
-# letters reorder a row, and a tab splits a menu option into glyph, label and subtext.
-DESK_COLS=64
+# Qt reorders right-to-left letters, combining marks and fallback-font glyphs can hide their
+# neighbours, and a tab splits an omarchy-menu option. So a space shows as ·, and anything
+# outside narrow and wide (measured in the menu font, for DESK_COLS) shows as \u{HEX}.
 # shellcheck disable=SC2016 # jq, not bash
-DESK_ROWS_JQ='
+DESK_CHARS_JQ='
 def narrow: (. >= 33 and . <= 126) or (. >= 161 and . <= 383 and . != 183) or (. >= 913 and . <= 969)
   or (. >= 1025 and . <= 1119) or (. >= 8208 and . <= 8212) or (. >= 8214 and . <= 8228) or . == 8230
   or (. >= 8592 and . <= 8601) or (. >= 9472 and . <= 9631);
@@ -1045,11 +1045,66 @@ def wide: . as $c | ((. >= 12289 and . <= 12329) or (. >= 12336 and . <= 12350) 
     | index([$c]) == null);
 def cell: if . == 32 then {s: [183], w: 1} elif narrow then {s: [.], w: 1} elif wide then {s: [.], w: 2}
   else "\\u{\(hex)}" | {s: explode, w: length} end;
+'
+# shellcheck disable=SC2016 # jq, not bash
+DESK_JQ='{ask: $ask, deadline: $deadline, lines: (.label | split("\n") | map([explode[] | cell | .s[]] | implode))}'
+
+# omarchy-menu elides a row past its width, which shrinks with screen size, scale and font.
+# DESK_COLS fits --width 760 only on a wide enough screen at the default scale and font.
+DESK_COLS=64
+# shellcheck disable=SC2016 # jq, not bash
+DESK_ROWS_JQ='
 def wrap($w): reduce (explode[] | cell) as $c ({rows: [], cur: [], n: 0};
   if .n + $c.w > $w and .n > 0 then .rows += [.cur] | .cur = $c.s | .n = $c.w
   else .cur += $c.s | .n += $c.w end) | .rows + [.cur] | map(implode);
 .label | split("\n") | map(wrap($cols - 2) | .[0] |= "  " + . | .[1:] |= map("» " + .)) | add | .[]
 '
+
+# omarchy-menu-select starts the cursor on the first row and returns a picked row's label. A
+# request row starts with its gutter and has no tab, so it can't return Deny or Allow once;
+# nothing else guards the pick.
+menu_approve() {
+  local n pick
+  n=$(grep -vc '^» ' <<<"$1")
+  pick=$({ printf '󰅖\tDeny\n'; printf '%s\n' "$1"; printf '󰄬\tAllow once\n'; } |
+    timeout "$DESK_APPROVE_TIMEOUT" omarchy-menu-select "glitch · ${2%\?} · $n line$( ((n == 1)) || echo s)" -- --width 760 2>/dev/null) || pick=""
+  [[ $pick == "Allow once" || $pick == Deny ]] || pick=""
+  [[ -z $pick ]] && omarchy-menu close >/dev/null 2>&1
+  echo "$pick"
+}
+
+# A label can pass Linux's 128 KiB limit on one argument, so the request goes in a file.
+# omarchy-shell gives up after 2 s by default, and show() builds every line inside the call.
+desk_show() {
+  local req="$RT/approve.$APPROVE_ID" got
+  find "$RT" -maxdepth 1 -name 'approve.*' -mmin +5 -delete 2>/dev/null
+  rm -f "$req.answer"
+  if jq -c --arg ask "$2" --argjson deadline $((${EPOCHREALTIME//[!0-9]/} / 1000 + DESK_APPROVE_TIMEOUT * 1000)) \
+    "$JQ_DEFS$DESK_CHARS_JQ$DESK_JQ" <<<"$1" >"$req.json" 2>>"$RT/glitch.log"; then
+    got=$(OMARCHY_SHELL_IPC_TIMEOUT=10s omarchy-shell glitch approve "$APPROVE_ID" 2>/dev/null)
+    [[ $got == ok ]] && return 0
+    [[ $got == busy ]] && { log "approve: another approval is open"; rm -f "$req.json"; return 2; }
+  fi
+  log "approve: couldn't show the desk card"
+  omarchy-shell -q glitch approveClose "$APPROVE_ID" >/dev/null 2>&1
+  rm -f "$req.json"
+  return 1
+}
+
+desk_wait() {
+  local req="$RT/approve.$APPROVE_ID" answer="" end
+  # shellcheck disable=SC2064 # expanded now: the trap runs after the locals are gone
+  trap "omarchy-shell -q glitch approveClose $APPROVE_ID >/dev/null 2>&1; rm -f ${req@Q}.json ${req@Q}.answer" EXIT
+  trap 'exit 1' TERM INT HUP
+  clock
+  end=$((CLOCK + DESK_APPROVE_TIMEOUT * 100))
+  while [[ ! -s $req.answer ]] && clock && ((CLOCK <= end)); do sleep 0.1; done
+  answer=$(cat "$req.answer" 2>/dev/null)
+  case "$answer" in
+  allow) echo "Allow once" ;;
+  deny) echo "Deny" ;;
+  esac
+}
 
 cmd_approve() {
   local in tool short cut shown ask pick before
@@ -1057,27 +1112,35 @@ cmd_approve() {
   { IFS= read -r tool; IFS= read -r short; IFS= read -r cut; IFS= read -r shown; } < <(jq -r "$JQ_DEFS$APPROVE_JQ"'
     | .tool, .short, .cut, (del(.tool) | tojson)' <<<"$in" 2>/dev/null)
   case $tool in
-  Bash) ask="Okay to run that command?" ;;
-  Edit | MultiEdit | Write | NotebookEdit) ask="Okay to change that file?" ;;
-  WebFetch | WebSearch) ask="Okay to go online for that?" ;;
-  *) ask="Okay to do that?" ;;
+  Bash) ask="Okay to run this command?" ;;
+  Edit | MultiEdit | Write | NotebookEdit) ask="Okay to change this file?" ;;
+  WebFetch | WebSearch) ask="Okay to go online for this?" ;;
+  *) ask="Okay to do this?" ;;
   esac
   log "approve? $short"
-  local rows="" why=""
+  local why="" rows=""
+  APPROVE_ID=${EPOCHREALTIME//[!0-9]/}$$
   if [[ $PORTAL == desk ]]; then
     if [[ -z $tool || $tool == null ]]; then
       why=nothing
     elif [[ $cut != 0 ]]; then
       why=long
-    else
-      rows=$(jq -r --argjson cols "$DESK_COLS" "$JQ_DEFS$DESK_ROWS_JQ" <<<"$shown" 2>>"$RT/glitch.log")
+    elif [[ $APPROVE_COMPACT == 1 ]]; then
+      rows=$(jq -r --argjson cols "$DESK_COLS" "$JQ_DEFS$DESK_CHARS_JQ$DESK_ROWS_JQ" <<<"$shown" 2>>"$RT/glitch.log")
       [[ -n $rows ]] || why=nothing
+    else
+      desk_show "$shown" "$ask"
+      case $? in 1) why=nothing ;; 2) why=busy ;; esac
     fi
   fi
   if [[ $why == long ]]; then
     log "approve: too long to show, denied"
     jq -cn '{hookSpecificOutput: {hookEventName: "PermissionRequest", decision: {behavior: "deny",
       message: "It was too long to show the user in full, so it was denied. Don\u0027t retry it as is; shorten it or split it into smaller steps."}}}'
+    return 0
+  elif [[ $why == busy ]]; then
+    jq -cn '{hookSpecificOutput: {hookEventName: "PermissionRequest", decision: {behavior: "deny",
+      message: "Another approval was waiting for the user, so this one was denied. Retry it once that one is answered."}}}'
     return 0
   elif [[ $why == nothing ]]; then
     log "approve: nothing to show, denied"
@@ -1090,20 +1153,15 @@ cmd_approve() {
   REACTION=$(reaction needs_you)
   set_state needs_you "$short"
   cue
-  APPROVE_ID=${EPOCHREALTIME/./}$$
   (speech_warm "ask.$APPROVE_ID" && speech_render "Need you: ${ask,}" && play "$SPEAK_SLOT.wav"; rm -f "$SPEAK_SLOT".*) </dev/null >/dev/null 2>&1 &
   if [[ $PORTAL == phone ]]; then
     pick=$(phone_approve "$shown" "$ask" "${cut:-1}")
   else
-    # omarchy-menu-select starts the cursor on the first row and returns a picked row's label.
-    # A request row starts with its gutter and has no tab, so it can't return Deny or Allow
-    # once; nothing else guards pick.
-    local n
-    n=$(grep -vc '^» ' <<<"$rows")
-    pick=$({ printf '󰅖\tDeny\n'; printf '%s\n' "$rows"; printf '󰄬\tAllow once\n'; } |
-      timeout 60 omarchy-menu-select "glitch · ${ask%\?} · $n line$( ((n == 1)) || echo s)" -- --width 760 2>/dev/null) || pick=""
-    [[ $pick == "Allow once" || $pick == Deny ]] || pick=""
-    [[ -z $pick ]] && omarchy-menu close >/dev/null 2>&1
+    if [[ $APPROVE_COMPACT == 1 ]]; then
+      pick=$(menu_approve "$rows" "$ask")
+    else
+      pick=$(desk_wait)
+    fi
     hush
   fi
   log "approve: ${pick:-no answer}"
@@ -1117,7 +1175,7 @@ cmd_approve() {
     case $pick in
     Deny) why="The user chose Deny." ;;
     Refused) why="The user tried to allow it, but it was refused." ;;
-    Unsent) why="It couldn't be shown on the user's phone, so it was denied." ;;
+    Unsent) why="It couldn't be shown to the user, so it was denied." ;;
     esac
     [[ $PORTAL == phone && $pick != Unsent && $cut != 0 ]] &&
       next="It was too long to review on the phone, so it can't be allowed there: don't retry it as is; shorten it or split it into smaller steps."

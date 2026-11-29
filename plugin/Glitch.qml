@@ -110,6 +110,13 @@ Item {
     function event(line: string): string { root.event(line); return "ok" }
     function hide(): string { root.core.hide(); root.f = root.core.frame(); return "ok" }
     function ping(): string { return "ok" }
+    function approve(id: string): string { return approval.show(id) }
+    function approveClose(id: string): string { approval.close(id); return "ok" }
+  }
+
+  ApproveCard {
+    id: approval
+    runtimeDir: root.runtimeDir
   }
 
   PanelWindow {

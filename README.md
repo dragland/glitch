@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/cdc3288a-8444-4d4a-a234-3a0bc62211b6
 - Local Whisper (voxtype) transcribes it, and your coding agent (Claude Code or Codex, whichever is Omarchy's default) does it headless
 - An orb at the bottom of the screen reacts as the agent works and beeps its mood
 - It speaks a one-line answer, and the full reply waits on a card that opens the conversation
-- When the agent needs permission, the orb asks out loud and Omarchy's menu offers Allow once / Deny
+- When the agent needs permission, the orb asks out loud and a card shows the whole request with Deny / Allow once
 - Root goes through `pkexec`, so you get Omarchy's fingerprint or password dialog
 
 ## The orb
@@ -131,7 +131,8 @@ glitch/
 ├── plugin/
 │   ├── orb.mjs        # The orb's logic, shared with the phone
 │   ├── orb.glsl       # The orb's shader, shared with the phone
-│   └── Glitch.qml     # Hosts the orb in the Omarchy shell
+│   ├── Glitch.qml     # Hosts the orb in the Omarchy shell
+│   └── ApproveCard.qml # The desk approval card
 ├── web/               # The phone portal's page and service worker
 ├── libexec/
 │   ├── cue            # Beep synth
