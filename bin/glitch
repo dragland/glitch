@@ -61,6 +61,32 @@ _remote)
   # --no-create-session-in-dir: it archives every session on stop.
   exec claude remote-control --spawn same-dir --chrome --permission-mode "$REMOTE_PERMISSION_MODE"
   ;;
+_inject)
+  # Claude's PostToolUse and Stop hooks (adapter_claude): hand the turn what the user said
+  # since it started (steer). Runs after every tool call, so it returns at once with no inbox.
+  [[ -e $RT/inbox ]] || exit 0
+  hook=$(cat)
+  # Only inside a subagent does hook input carry agent_id; the words are for the main agent.
+  [[ $(jq -r '.agent_id // empty' <<<"$hook" 2>/dev/null) == "" ]] || exit 0
+  if [[ ${2:-} == --stop ]]; then
+    # Claude's own cap of 8 consecutive Stop blocks resets on every tool call.
+    stops=$(cat "$RT/stops" 2>/dev/null)
+    ((${stops:-0} < 5)) || exit 0
+  fi
+  said=$({ flock 7 && cat "$RT/inbox" && rm -f "$RT/inbox"; } 7>"$RT/inbox.lock" 2>/dev/null)
+  [[ -n $said ]] || exit 0
+  # Claude swaps an additionalContext over 10,000 characters for a stub. jq -R replaces
+  # bytes that aren't UTF-8.
+  if [[ ${2:-} == --stop ]]; then
+    printf '%s' $((${stops:-0} + 1)) >"$RT/stops"
+    # A Stop block's reason is the agent's next prompt.
+    printf '%s' "$said" | jq -Rsc '{decision: "block", reason: (sub("\n+$"; "") | .[0:9000])}'
+  else
+    printf '%s' "$said" | jq -Rsc '{hookSpecificOutput: {hookEventName: "PostToolUse",
+      additionalContext: ("The user just said, mid-turn: " + (sub("\n+$"; "") | .[0:9000]))}}'
+  fi
+  exit 0
+  ;;
 esac
 
 PY="$DATA/venv/bin/python"
@@ -254,7 +280,6 @@ reaction() { reactions 'getpath($k | split(".")) // .mood.calm' --arg k "$1" || 
 
 voice_prompt() {
   if [[ -f $USER_CONF/voice-prompt.md ]]; then cat "$USER_CONF/voice-prompt.md"; else cat "$GLITCH_HOME/config/voice-prompt.md"; fi
-  if [[ $PORTAL == phone ]]; then printf '\n%s\n' "$PHONE_PROMPT"; fi
 }
 
 cue() {
@@ -524,8 +549,15 @@ adapter_claude() {
   # one to `glitch _approve`.
   local hook wait=$((DESK_APPROVE_TIMEOUT + 25))
   [[ $PORTAL == phone ]] && wait=$((PORTAL_APPROVE_TIMEOUT + 15))
-  hook=$(jq -cn --arg cmd "$(printf '%q _approve' "$GLITCH_HOME/bin/glitch")" --argjson wait "$wait" \
-    '{hooks: {PermissionRequest: [{matcher: "*", hooks: [{type: "command", command: $cmd, timeout: $wait}]}]}}')
+  # PostToolUse and Stop pass on what the user says mid-turn (steer). A hook command
+  # that's missing exits 2, which blocks, hence `|| exit 0`.
+  local me
+  me=$(printf '%q' "$GLITCH_HOME/bin/glitch")
+  hook=$(jq -cn --arg cmd "$me _approve" --arg inject "$me _inject || exit 0" \
+    --arg stop "$me _inject --stop || exit 0" --argjson wait "$wait" \
+    '{hooks: {PermissionRequest: [{matcher: "*", hooks: [{type: "command", command: $cmd, timeout: $wait}]}],
+      PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $inject, timeout: 10}]}],
+      Stop: [{hooks: [{type: "command", command: $stop, timeout: 10}]}]}}')
   args=(-p --output-format stream-json --verbose --include-partial-messages
     --permission-mode auto --permission-prompts none --settings "$hook" --chrome
     --thinking-display summarized
@@ -562,6 +594,12 @@ adapter_claude() {
       if ((.tool_use_result | objects | .status) // "") == "async_launched" then empty
       else (.message.content | arrays | .[] | objects | select(.type == "tool_result") | "toolend \(.tool_use_id | id)") end
     elif .type == "system" and .subtype == "task_notification" and .tool_use_id != null then "toolend \(.tool_use_id | id)"
+    # Only "rejected" is a limit hit: "allowed_warning" carries resetsAt too.
+    elif .type == "rate_limit_event" then
+      .rate_limit_info // {} | select(.status == "rejected") | "limit \(.resetsAt // "")"
+    # A resumed -p run can emit a placeholder result (num_turns 0, the restored
+    # totals) before it runs; taken as the reply, it would hide a crash after it.
+    elif .type == "result" and .num_turns == 0 and (.is_error | not) then empty
     elif .type == "result" then
       "sid \(.session_id)",
       (([.modelUsage[]?.contextWindow] | map(select(. != null)) | max) // empty | "window \(.)"),
@@ -774,13 +812,74 @@ heard() {
     echo "$cmd"
     return
   fi
+  if [[ $fresh == false ]] && steer "$text"; then
+    echo turn
+    return
+  fi
   setsid "$0" _turn "$fresh" "$speech" <<<"$text" >/dev/null 2>&1 8>&- &
   if [[ -z $text ]]; then echo fresh; else echo turn; fi
 }
 
+# Mid-turn steering. What the user says while a turn runs on the same surface goes to
+# $RT/inbox, which `glitch _inject` hands the agent after its next tool call or as it
+# stops. Speech on the other surface waits for turn.lock instead: a turn answers where it
+# started. Writers, the hooks and turn_exit all hold inbox.lock, and the turn removes
+# turn.portal under it, so nothing lands in an inbox no one will read.
+steer() {
+  (
+    flock 7
+    [[ $(turn_portal) == "$PORTAL" ]] || exit 1
+    { cat "$RT/inbox" 2>/dev/null; printf '%s\n' "${1//$'\n'/ }"; } >"$RT/inbox.$$" && mv "$RT/inbox.$$" "$RT/inbox"
+  ) 7>"$RT/inbox.lock" || return 1
+  log "steer: $1"
+  ev heard
+  trace heard "$(jq -cn --arg t "$1" '$t')"
+  REACTION=$(reaction thinking) set_state thinking "heard mid-turn" thinking
+}
+
+# What's still in the inbox when a turn ends (the agent finished before reading it, or
+# runs without hooks) becomes the next turn.
+turn_exit() {
+  local left
+  left=$({ flock 7 && cat "$RT/inbox" 2>/dev/null; rm -f "$RT/inbox" "$RT/turn.portal"; } 7>"$RT/inbox.lock")
+  [[ -n $left ]] || return 0
+  log "turn: running what was said after the agent finished"
+  setsid "$0" _turn false <<<"${left%$'\n'}" >/dev/null 2>&1 7>&- 8>&- 9>&- &
+}
+
+# The phone's note rides on the message, not the system prompt: desk and phone share
+# one resumed session, and a system prompt that changes between turns throws away the
+# prompt cache (and, on models that keep it, the earlier thinking).
+turn_message() {
+  [[ $PORTAL == phone ]] && printf '%s\n\n' "$PHONE_PROMPT"
+  printf '%s' "$1"
+}
+
+# spoken_until EPOCH: " until three thirty", with the day when it's not within the next
+# 20 hours; nothing for a time it can't read.
+spoken_until() {
+  [[ $1 =~ ^[0-9]{9,11}$ ]] || return 0
+  local h m num=(oh one two three four five six seven eight nine ten eleven twelve thirteen
+    fourteen fifteen sixteen seventeen eighteen nineteen) tens=([2]=twenty thirty forty fifty)
+  printf -v h '%(%-I)T' "$1"
+  printf -v m '%(%-M)T' "$1"
+  printf ' until '
+  (($1 - EPOCHSECONDS > 72000)) && printf '%(%A)T at ' "$1"
+  printf '%s' "${num[h]}"
+  if ((m >= 20)); then
+    printf ' %s' "${tens[m / 10]}"
+    ((m % 10)) && printf ' %s' "${num[m % 10]}"
+  elif ((m >= 10)); then
+    printf ' %s' "${num[m]}"
+  elif ((m > 0)); then
+    printf ' oh %s' "${num[m]}"
+  fi
+  return 0
+}
+
 cmd_turn() {
   local text=$1 fresh=${2:-false} agent kind rest result="" say="" mood="" denied=0
-  local failed="" exit_code="" replied=false body words="" activity="" last_decide=0 fin
+  local failed="" limit="" exit_code="" replied=false body words="" activity="" last_decide=0 fin
   local tcat id status window contour lead=0.4 note=""
   exec 9>"$RT/turn.lock"
   if [[ -z $text ]]; then
@@ -794,9 +893,10 @@ cmd_turn() {
     set_state thinking "waiting for the last request" "waiting for the last request"
     flock 9
   fi
-  trap 'rm -f "$RT/turn.portal"' EXIT
+  trap turn_exit EXIT
   write_atomic "$RT/turn.portal" "$PORTAL $$"
   echo $$ >"$RT/turn.pid"
+  rm -f "$RT/stops"
   [[ $fresh == true ]] && forget_session
   [[ -n ${3:-} ]] && write_atomic "$RT/speech.json" "$3"
 
@@ -873,9 +973,10 @@ cmd_turn() {
     say) say=$rest replied=true ;;
     result) result=$(jq -r . <<<"$rest") replied=true ;;
     error) failed=$rest replied=true ;;
+    limit) limit=${rest:-unknown} ;;
     exit) exit_code=$rest ;;
     esac
-  done < <(printf '%s' "$text" | run_agent "$agent" "$SID")
+  done < <(turn_message "$text" | run_agent "$agent" "$SID")
 
   ev rest
   rm -f "$RT/turn.pid"
@@ -901,7 +1002,12 @@ cmd_turn() {
   body=$(markup_escape "${result:0:900}")
   stop_live
 
-  [[ -n $failed ]] && say="Sorry, something went wrong."
+  if [[ -n $limit ]]; then
+    failed=${failed:-"usage limit reached, resets at $limit"}
+    say="I'm out of tokens$(spoken_until "$limit")."
+  elif [[ -n $failed ]]; then
+    say="I'm afraid I can't do that."
+  fi
   # shellcheck disable=SC2016 # jq, not bash
   [[ -x $PY ]] && jqs '{phase:"done", user:$s[0], say:$s[1], reply:$s[2], mood:$s[3], failed:($s[4] == "true"),
     history:($s[5] | fromjson), speech:($s[6] | fromjson), deadline:4}' -- "$text" "$say" "${result:0:900}" "$mood" \
@@ -913,7 +1019,7 @@ cmd_turn() {
 
   local state summary
   if [[ -n $failed ]]; then
-    state=error summary="glitch: something went wrong"
+    state=error summary=$say
     REACTION=$(reaction error)
     body=$(markup_escape "$failed")
   elif [[ ${say,,} == "need you"* ]]; then
@@ -1213,6 +1319,8 @@ cmd_cancel() {
     rm -f "$RT/recording" "$RT/force-new"
   fi
   owner=$(turn_portal)
+  # Words said to the turn being cancelled go with it.
+  { flock 7 && rm -f "$RT/inbox"; } 7>"$RT/inbox.lock"
   hush
   pid=$(cat "$RT/turn.pid" 2>/dev/null)
   if [[ -n $pid ]] && grep -qs "_turn" "/proc/$pid/cmdline" &&
@@ -1239,12 +1347,19 @@ cmd_cancel() {
 # message, but drops a turn left waiting with no process (an unanswered
 # question, a /loop).
 cmd_reap() {
-  local main dir recent p top up grace procs
+  local main dir recent p top up grace procs exe bin stale=false
   [[ $REMOTE_IDLE_MIN =~ ^[1-9][0-9]*$ ]] || { echo "REMOTE_IDLE_MIN must be a positive number" >&2; return 1; }
   main=$(systemctl --user show -p MainPID --value glitch-remote.service)
   ((${main:-0} > 0)) || return 0
+  # An update leaves an idle server on the old claude until something restarts it: a
+  # package update deletes the binary it runs, a version manager (mise) moves the path
+  # it was started by (installs/claude/latest/claude) to a new version.
+  exe=$(readlink "/proc/$main/exe")
+  bin=$(tr '\0' '\n' <"/proc/$main/cmdline" | head -1)
+  [[ $bin == /* ]] && bin=$(readlink -f "$bin")
+  [[ $exe == *" (deleted)" || ($bin == /* && -n $exe && $bin != "$exe") ]] && stale=true
   # A restart leaves one pre-created session, so with one there's nothing to free.
-  (($(pgrep -c -P "$main") > 1)) || return 0
+  [[ $stale == true ]] || (($(pgrep -c -P "$main") > 1)) || return 0
   dir=$(tr '\0' '\n' <"/proc/$main/environ" | sed -n 's/^CLAUDE_CONFIG_DIR=//p')
   dir="${dir:-$HOME/.claude}/projects"
   [[ -d $dir ]] || return 0
@@ -1267,7 +1382,11 @@ cmd_reap() {
     ((${up:-0} > 1)) || return 0
     (($(stat_field "$top" 20) - $(stat_field "$up" 20) <= grace)) || return 0
   done
-  log "remote: every session idle ${REMOTE_IDLE_MIN}m, restarting glitch-remote"
+  if [[ $stale == true ]]; then
+    log "remote: claude was updated (running ${exe}), restarting glitch-remote"
+  else
+    log "remote: every session idle ${REMOTE_IDLE_MIN}m, restarting glitch-remote"
+  fi
   systemctl --user restart glitch-remote.service
 }
 

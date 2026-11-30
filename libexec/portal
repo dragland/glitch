@@ -36,7 +36,7 @@ Events. Each carries its "type". bin/glitch writes all but `turn` and `hello`.
            ("running journalctl", "thinking", "waiting for the last request", "didn't
            catch that", "cancelled"); detail: for logs
   signal   {line}         an orb.events line (plugin/orb.mjs) other than "say"; "turn" starts
-                          a phone turn, "rest" ends its work
+                          a phone turn, "rest" ends its work, "heard" marks words said mid-turn
   heard    {text}         a phone turn started on this text
   clip     {id, url, kind, ms, env, with, delay, approve}  see Clips; this server adds url
   reply    {summary, body, speech}  summary: the spoken line, the one that would be spoken,
@@ -46,6 +46,7 @@ Events. Each carries its "type". bin/glitch writes all but `turn` and `hello`.
            during a turn. text is at most 400 characters, plus "…" when cut. kind is one of:
              think  a thought (a summary of the agent's reasoning)
              note   a message it wrote that wasn't the reply
+             heard  what the user said mid-turn, which the turn took
              zh     a sentence being muttered in Mandarin. text is the sentence in
                     English, zh the line, clip the id of its mutter clip, and ruby the
                     text the voice read as [text, pinyin] pairs: one character with
