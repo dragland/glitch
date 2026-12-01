@@ -758,7 +758,7 @@ cmd_stop() {
   if ((${EPOCHREALTIME//[!0-9]/} - started < 400000)); then
     voxtype record cancel >/dev/null 2>&1
     rm -f "$RT/force-new"
-    set_state idle "slip"
+    settle "slip"
     return
   fi
   REACTION=$(reaction listening)
@@ -792,7 +792,7 @@ heard() {
   esac
   if [[ -z $text ]]; then
     chime unsure
-    set_state idle "didn't catch that" "didn't catch that"
+    settle "didn't catch that" "didn't catch that"
     echo empty
     return
   fi
@@ -818,6 +818,15 @@ heard() {
   fi
   setsid "$0" _turn "$fresh" "$speech" <<<"$text" >/dev/null 2>&1 8>&- &
   if [[ -z $text ]]; then echo fresh; else echo turn; fi
+}
+
+# After a recording that went nowhere: back to the turn's look if one runs on this surface.
+settle() {
+  if [[ $(turn_portal) == "$PORTAL" ]]; then
+    REACTION=$(reaction thinking) set_state thinking "$@"
+  else
+    set_state idle "$@"
+  fi
 }
 
 # Mid-turn steering. What the user says while a turn runs on the same surface goes to
@@ -920,7 +929,7 @@ cmd_turn() {
   speech_warm
   LAST_MUTTER=$EPOCHSECONDS
   REACTION=$(reaction thinking)
-  set_state thinking "$text" thinking
+  recording || set_state thinking "$text" thinking
   live_decide "$text" "" ""
 
   cd "$WORKDIR" 2>/dev/null || cd "$HOME"
@@ -941,9 +950,11 @@ cmd_turn() {
       [[ -n $note ]] && trace note "$note"
       note=""
       REACTION=$(cat "$RT/live.json" 2>/dev/null || reaction "tool.$tcat")
-      set_state tool "$activity" "$status"
+      # While the user records mid-turn, the orb shows them listening and no beep
+      # reaches the mic.
+      recording || set_state tool "$activity" "$status"
       ev "tool $id $tcat"
-      cue --beeps 1
+      recording || cue --beeps 1
       live_decide "$text" "$activity" "$words"
       last_decide=$EPOCHSECONDS
       ;;
@@ -990,7 +1001,12 @@ cmd_turn() {
     expire_later
     exit 0
   fi
-  if [[ $replied == false ]]; then
+  # timeout(1) exits 124 when it stops the agent at TURN_TIMEOUT, 137 when it has to kill it.
+  local timed_out=false
+  if [[ $exit_code == 124 || $exit_code == 137 ]]; then
+    timed_out=true
+    failed="stopped after TURN_TIMEOUT ($TURN_TIMEOUT)${failed:+: $failed}"
+  elif [[ $replied == false ]]; then
     failed="the agent stopped without replying (exit ${exit_code:-?}, see glitch.log)"
   fi
   if [[ -z $say && -z $failed ]]; then
@@ -1005,6 +1021,8 @@ cmd_turn() {
   if [[ -n $limit ]]; then
     failed=${failed:-"usage limit reached, resets at $limit"}
     say="I'm out of tokens$(spoken_until "$limit")."
+  elif [[ $timed_out == true ]]; then
+    say="That took too long, so I stopped."
   elif [[ -n $failed ]]; then
     say="I'm afraid I can't do that."
   fi
@@ -1038,7 +1056,7 @@ cmd_turn() {
   else
     ((CARD_SECONDS > 0)) && notify "$summary" "$body" --exec "$0" open &
   fi
-  set_state "$state" "$say"
+  recording || set_state "$state" "$say"
   (
     timeout 5 tail -s 0.05 --pid="$decide_pid" -f /dev/null 2>/dev/null
     fin=$(cat "$RT/final.out" 2>/dev/null)
