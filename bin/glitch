@@ -30,6 +30,20 @@ USER_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/glitch"
 RT="${XDG_RUNTIME_DIR:-/run/user/$UID}/glitch"
 mkdir -p "$RT"
 CARD="$RT/card"
+
+inbox_take() {
+  local max=$1 out="" rest="" l
+  shift
+  {
+    flock 7
+    while IFS= read -r l; do
+      if [[ -z $rest ]] && ((max == 0 || ${#out} == 0 || ${#out} + ${#l} < max)); then out+=$l$'\n'; else rest+=$l$'\n'; fi
+    done < <(cat "$RT/inbox" 2>/dev/null)
+    if [[ -n $rest ]]; then printf '%s' "$rest" >"$RT/inbox"; else rm -f "$RT/inbox"; fi
+    rm -f "$@"
+  } 7>"$RT/inbox.lock"
+  printf '%s' "$out"
+}
 [[ $RT == "/run/user/$UID/glitch" ]] && CARD="${XDG_STATE_HOME:-$HOME/.local/state}/glitch/card"
 
 # shellcheck source=../config/glitch.conf
@@ -60,6 +74,26 @@ _remote)
   # (CLAUDE_CONFIG_DIR, which glitch _reap reads) and execs the real binary. Never add
   # --no-create-session-in-dir: it archives every session on stop.
   exec claude remote-control --spawn same-dir --chrome --permission-mode "$REMOTE_PERMISSION_MODE"
+  ;;
+_inject)
+  [[ -e $RT/inbox ]] || exit 0
+  # Hook input has agent_id only inside a subagent. Claude drops hookSpecificOutput whose
+  # hookEventName isn't the firing event's.
+  event=$(jq -r 'if .agent_id then empty else .hook_event_name // empty end' 2>/dev/null)
+  [[ -n $event ]] || exit 0
+  stops=$(cat "$RT/stops" 2>/dev/null)
+  [[ $stops =~ ^[0-9]{1,3}$ ]] || stops=0
+  # Claude's cap of 8 consecutive Stop blocks resets on every tool call.
+  [[ ${2:-} == --stop ]] && ((stops >= 5)) && exit 0
+  # Claude replaces an additionalContext over 10,000 characters with a file path and a preview.
+  said=$(inbox_take 9900)
+  [[ -n $said ]] || exit 0
+  [[ ${2:-} == --stop ]] && printf '%s' $((stops + 1)) >"$RT/stops"
+  # A Stop block's reason is the agent's next prompt. jq -R replaces invalid UTF-8.
+  printf '%s' "$said" | jq -Rsc --arg stop "${2:-}" --arg event "$event" '"The user just said, mid-turn: " + .[0:9900] |
+    if $stop == "--stop" then {decision: "block", reason: .}
+    else {hookSpecificOutput: {hookEventName: $event, additionalContext: .}} end'
+  exit 0
   ;;
 esac
 
@@ -228,7 +262,7 @@ current_sid() {
 }
 
 forget_session() {
-  rm -f "$RT/sid" "$RT/sid.agent" "$RT/history.jsonl"
+  rm -f "$RT/sid" "$RT/sid.agent" "$RT/sid.portal" "$RT/history.jsonl"
   close_card
   phone_fresh
 }
@@ -254,7 +288,8 @@ reaction() { reactions 'getpath($k | split(".")) // .mood.calm' --arg k "$1" || 
 
 voice_prompt() {
   if [[ -f $USER_CONF/voice-prompt.md ]]; then cat "$USER_CONF/voice-prompt.md"; else cat "$GLITCH_HOME/config/voice-prompt.md"; fi
-  if [[ $PORTAL == phone ]]; then printf '\n%s\n' "$PHONE_PROMPT"; fi
+  printf '\n'
+  cat "$GLITCH_HOME/config/voice-mechanics.md"
 }
 
 cue() {
@@ -524,8 +559,16 @@ adapter_claude() {
   # one to `glitch _approve`.
   local hook wait=$((DESK_APPROVE_TIMEOUT + 25))
   [[ $PORTAL == phone ]] && wait=$((PORTAL_APPROVE_TIMEOUT + 15))
-  hook=$(jq -cn --arg cmd "$(printf '%q _approve' "$GLITCH_HOME/bin/glitch")" --argjson wait "$wait" \
-    '{hooks: {PermissionRequest: [{matcher: "*", hooks: [{type: "command", command: $cmd, timeout: $wait}]}]}}')
+  # A failed tool call fires only PostToolUseFailure. A failing hook shows the agent an
+  # error, and exit 2 blocks a Stop, hence `|| exit 0`.
+  local me
+  me=$(printf '%q' "$GLITCH_HOME/bin/glitch")
+  hook=$(jq -cn --arg cmd "$me _approve" --arg inject "$me _inject || exit 0" \
+    --arg stop "$me _inject --stop || exit 0" --argjson wait "$wait" \
+    '{hooks: {PermissionRequest: [{matcher: "*", hooks: [{type: "command", command: $cmd, timeout: $wait}]}],
+      PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $inject, timeout: 10}]}],
+      PostToolUseFailure: [{matcher: "*", hooks: [{type: "command", command: $inject, timeout: 10}]}],
+      Stop: [{hooks: [{type: "command", command: $stop, timeout: 10}]}]}}')
   args=(-p --output-format stream-json --verbose --include-partial-messages
     --permission-mode auto --permission-prompts none --settings "$hook" --chrome
     --thinking-display summarized
@@ -562,6 +605,13 @@ adapter_claude() {
       if ((.tool_use_result | objects | .status) // "") == "async_launched" then empty
       else (.message.content | arrays | .[] | objects | select(.type == "tool_result") | "toolend \(.tool_use_id | id)") end
     elif .type == "system" and .subtype == "task_notification" and .tool_use_id != null then "toolend \(.tool_use_id | id)"
+    # "rejected" with isUsingOverage or overageInUse: extra usage served the request.
+    elif .type == "rate_limit_event" then
+      .rate_limit_info // {} | select(.status == "rejected" and .isUsingOverage != true and .overageInUse != true)
+      | "limit \(.resetsAt // "")"
+    # A resumed -p run can emit a placeholder result (num_turns 0, the restored
+    # totals) before it runs; taken as the reply, it would hide a crash after it.
+    elif .type == "result" and .num_turns == 0 and (.is_error | not) then empty
     elif .type == "result" then
       "sid \(.session_id)",
       (([.modelUsage[]?.contextWindow] | map(select(. != null)) | max) // empty | "window \(.)"),
@@ -720,7 +770,7 @@ cmd_stop() {
   if ((${EPOCHREALTIME//[!0-9]/} - started < 400000)); then
     voxtype record cancel >/dev/null 2>&1
     rm -f "$RT/force-new"
-    set_state idle "slip"
+    settle "slip"
     return
   fi
   REACTION=$(reaction listening)
@@ -744,7 +794,7 @@ speech_stats() {
     '($ms / 1000) as $s | {seconds: ($s * 10 | round / 10), wps: (if $s > 0 then $words / $s * 10 | round / 10 else 0 end)}' 2>/dev/null
 }
 
-# Prints empty, pair, unpair, fresh or turn: libexec/portal's /api/talk outcome.
+# Prints empty, pair, unpair, fresh, steered or turn: libexec/portal's /api/talk outcome.
 heard() {
   local text=$1 fresh=${2:-false} speech=${3:-} bare cmd=""
   # Whisper invents these from silence.
@@ -754,7 +804,7 @@ heard() {
   esac
   if [[ -z $text ]]; then
     chime unsure
-    set_state idle "didn't catch that" "didn't catch that"
+    settle "didn't catch that" "didn't catch that"
     echo empty
     return
   fi
@@ -774,17 +824,93 @@ heard() {
     echo "$cmd"
     return
   fi
+  if [[ $fresh == false ]] && steer "$text"; then
+    echo steered
+    return
+  fi
+  [[ $fresh == true ]] && printf '%s' "$PORTAL" >"$RT/fresh.queued"
   setsid "$0" _turn "$fresh" "$speech" <<<"$text" >/dev/null 2>&1 8>&- &
   if [[ -z $text ]]; then echo fresh; else echo turn; fi
 }
 
+turn_working() { [[ -e $RT/turn.pid && $(turn_portal) == "$PORTAL" ]]; }
+
+settle() {
+  if turn_working; then
+    REACTION=$(cat "$RT/live.json" 2>/dev/null || reaction thinking) set_state thinking "$@"
+  else
+    set_state idle "$@"
+  fi
+}
+
+steer() {
+  local portal pid
+  [[ $(cat "$RT/fresh.queued" 2>/dev/null) != "$PORTAL" && $(agent_name) == claude ]] || return 1
+  {
+    flock 7 && read -r portal pid <"$RT/turn.portal" && [[ $portal == "$PORTAL" ]] &&
+      kill -0 "$pid" && [[ ! -e $RT/cancel.$pid ]] && printf '%s\n' "${1//$'\n'/ }" >>"$RT/inbox"
+  } 7>"$RT/inbox.lock" 2>/dev/null || return 1
+  log "steer: $1"
+  ev steer
+  trace steer "$(jq -cn --arg t "$1" '$t')"
+  turn_working && [[ $(jq -r .state "$(state_file)" 2>/dev/null) != needs_you ]] &&
+    REACTION=$(cat "$RT/live.json" 2>/dev/null || reaction thinking) set_state thinking "steered" thinking
+  return 0
+}
+
+turn_exit() {
+  local left
+  left=$(inbox_take 0 "$RT/turn.portal")
+  [[ -e $RT/cancel.$$ ]] && left=""
+  rm -f "$RT/cancel.$$"
+  [[ -n $left ]] || return 0
+  log "turn: running what was said after the agent finished"
+  setsid "$0" _turn false <<<"$left" >/dev/null 2>&1 7>&- 8>&- 9>&- &
+}
+
+turn_message() {
+  if [[ $PORTAL == phone ]]; then
+    printf '%s\n\n' "$PHONE_PROMPT"
+  elif [[ $2 == phone ]]; then
+    printf '%s\n\n' "$DESK_PROMPT"
+  fi
+  printf '%s' "$1"
+}
+
+# Piper reads "3:05" as "three zero five".
+spoken_until() {
+  [[ $1 =~ ^[0-9]{9,11}$ ]] && (($1 > EPOCHSECONDS)) || return 0
+  local h m day today tomorrow
+  printf -v m '%(%-M)T' "$1"
+  printf -v h '%(%H)T' "$1"
+  printf -v day '%(%F)T' $(($1 - (m == 0 && 10#$h == 0)))
+  printf -v today '%(%F)T' -1
+  printf -v tomorrow '%(%F)T' $((EPOCHSECONDS + 86400))
+  printf ' until '
+  if [[ $day == "$tomorrow" ]]; then
+    printf 'tomorrow at '
+  elif [[ $day != "$today" ]]; then
+    printf '%(%A)T at ' $(($1 - (m == 0 && 10#$h == 0)))
+  fi
+  if ((m == 0 && 10#$h % 12 == 0)); then
+    ((10#$h == 0)) && printf midnight || printf noon
+  elif ((m == 0)); then
+    printf '%(%-I %p)T' "$1"
+  elif ((m < 10)); then
+    printf '%(%-I)T oh %s %(%p)T' "$1" "$m" "$1"
+  else
+    printf '%(%-I:%M %p)T' "$1"
+  fi
+}
+
 cmd_turn() {
   local text=$1 fresh=${2:-false} agent kind rest result="" say="" mood="" denied=0
-  local failed="" exit_code="" replied=false body words="" activity="" last_decide=0 fin
-  local tcat id status window contour lead=0.4 note=""
+  local failed="" limit="" exit_code="" replied=false body words="" activity="" last_decide=0 fin
+  local tcat id status window contour lead=0.4 note="" prev started
   exec 9>"$RT/turn.lock"
   if [[ -z $text ]]; then
     flock 9
+    rm -f "$RT/fresh.queued"
     forget_session
     REACTION=$(reaction mood.calm) set_state done "fresh session"
     REACTION=$(reaction mood.calm) cue --beeps 2
@@ -794,10 +920,14 @@ cmd_turn() {
     set_state thinking "waiting for the last request" "waiting for the last request"
     flock 9
   fi
-  trap 'rm -f "$RT/turn.portal"' EXIT
+  trap turn_exit EXIT
+  [[ -n $(inbox_take 0 "$RT/stops") ]] && log "turn: dropped words left by a dead turn"
+  [[ $fresh == true ]] && rm -f "$RT/fresh.queued"
   write_atomic "$RT/turn.portal" "$PORTAL $$"
   echo $$ >"$RT/turn.pid"
   [[ $fresh == true ]] && forget_session
+  prev=$(cat "$RT/sid.portal" 2>/dev/null)
+  printf '%s' "$PORTAL" >"$RT/sid.portal"
   [[ -n ${3:-} ]] && write_atomic "$RT/speech.json" "$3"
 
   agent=$(agent_name)
@@ -820,10 +950,11 @@ cmd_turn() {
   speech_warm
   LAST_MUTTER=$EPOCHSECONDS
   REACTION=$(reaction thinking)
-  set_state thinking "$text" thinking
+  recording || set_state thinking "$text" thinking
   live_decide "$text" "" ""
 
   cd "$WORKDIR" 2>/dev/null || cd "$HOME"
+  started=$EPOCHSECONDS
   while IFS= read -r line; do
     kind=${line%% *}
     rest=${line#* }
@@ -841,9 +972,9 @@ cmd_turn() {
       [[ -n $note ]] && trace note "$note"
       note=""
       REACTION=$(cat "$RT/live.json" 2>/dev/null || reaction "tool.$tcat")
-      set_state tool "$activity" "$status"
+      recording || set_state tool "$activity" "$status"
       ev "tool $id $tcat"
-      cue --beeps 1
+      recording || cue --beeps 1
       live_decide "$text" "$activity" "$words"
       last_decide=$EPOCHSECONDS
       ;;
@@ -873,9 +1004,10 @@ cmd_turn() {
     say) say=$rest replied=true ;;
     result) result=$(jq -r . <<<"$rest") replied=true ;;
     error) failed=$rest replied=true ;;
+    limit) limit=${rest:-?} ;;
     exit) exit_code=$rest ;;
     esac
-  done < <(printf '%s' "$text" | run_agent "$agent" "$SID")
+  done < <(turn_message "$text" "${SID:+$prev}" | run_agent "$agent" "$SID")
 
   ev rest
   rm -f "$RT/turn.pid"
@@ -889,9 +1021,14 @@ cmd_turn() {
     expire_later
     exit 0
   fi
-  if [[ $replied == false ]]; then
+  # timeout(1) exits 124 when it stops the agent, and 137 for any SIGKILL, its own or not.
+  local oops="I'm afraid I can't do that."
+  if [[ -z $result ]] && ((exit_code == 124 || (exit_code == 137 && EPOCHSECONDS - started >= TURN_TIMEOUT))); then
+    oops="That took too long, so I stopped." failed="stopped after TURN_TIMEOUT ($TURN_TIMEOUT)${failed:+: $failed}"
+  elif [[ $replied == false ]]; then
     failed="the agent stopped without replying (exit ${exit_code:-?}, see glitch.log)"
   fi
+  [[ -n $limit && -n $failed ]] && oops="I'm out of tokens$(spoken_until "$limit")."
   if [[ -z $say && -z $failed ]]; then
     say=$(sed -E 's/([.!?]) .*/\1/' <<<"${result:0:400}" | head -1)
     say=${say:0:160}
@@ -901,7 +1038,7 @@ cmd_turn() {
   body=$(markup_escape "${result:0:900}")
   stop_live
 
-  [[ -n $failed ]] && say="Sorry, something went wrong."
+  [[ -n $failed ]] && say=$oops
   # shellcheck disable=SC2016 # jq, not bash
   [[ -x $PY ]] && jqs '{phase:"done", user:$s[0], say:$s[1], reply:$s[2], mood:$s[3], failed:($s[4] == "true"),
     history:($s[5] | fromjson), speech:($s[6] | fromjson), deadline:4}' -- "$text" "$say" "${result:0:900}" "$mood" \
@@ -913,7 +1050,7 @@ cmd_turn() {
 
   local state summary
   if [[ -n $failed ]]; then
-    state=error summary="glitch: something went wrong"
+    state=error summary=$say
     REACTION=$(reaction error)
     body=$(markup_escape "$failed")
   elif [[ ${say,,} == "need you"* ]]; then
@@ -931,6 +1068,12 @@ cmd_turn() {
       -- "$say" "${failed:-$result}" "$([[ -s $RT/say.wav ]] && echo true || echo false)")"
   else
     ((CARD_SECONDS > 0)) && notify "$summary" "$body" --exec "$0" open &
+  fi
+  while recording && ((EPOCHSECONDS - started < TURN_TIMEOUT + RECORD_LIMIT)); do sleep 0.2; done
+  if [[ -e $RT/cancel.$$ ]]; then
+    log "reply cancelled"
+    expire_later
+    exit 0
   fi
   set_state "$state" "$say"
   (
@@ -1213,6 +1356,8 @@ cmd_cancel() {
     rm -f "$RT/recording" "$RT/force-new"
   fi
   owner=$(turn_portal)
+  { read -r _ pid <"$RT/turn.portal" && kill -0 "$pid" && touch "$RT/cancel.$pid"; } 2>/dev/null
+  inbox_take 0 >/dev/null
   hush
   pid=$(cat "$RT/turn.pid" 2>/dev/null)
   if [[ -n $pid ]] && grep -qs "_turn" "/proc/$pid/cmdline" &&
@@ -1221,7 +1366,6 @@ cmd_cancel() {
     pkill -INT -s "$pid" -x claude 2>/dev/null
     for _ in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
     pkill -TERM -s "$pid" 2>/dev/null
-    rm -f "$RT/cancel.$pid"
     exec 9>"$RT/turn.lock"
     flock -w 2 9 || return 0
     PORTAL=${owner:-$PORTAL} ev rest
@@ -1239,12 +1383,18 @@ cmd_cancel() {
 # message, but drops a turn left waiting with no process (an unanswered
 # question, a /loop).
 cmd_reap() {
-  local main dir recent p top up grace procs
+  local main dir recent p top up grace procs exe bin stale=false
   [[ $REMOTE_IDLE_MIN =~ ^[1-9][0-9]*$ ]] || { echo "REMOTE_IDLE_MIN must be a positive number" >&2; return 1; }
   main=$(systemctl --user show -p MainPID --value glitch-remote.service)
   ((${main:-0} > 0)) || return 0
+  # After a claude update, a package manager has deleted the running binary, or mise has
+  # pointed the path it started from (installs/claude/latest/claude) at a new version.
+  exe=$(readlink "/proc/$main/exe")
+  bin=$(tr '\0' '\n' <"/proc/$main/cmdline" | head -1)
+  [[ $bin == /* ]] && bin=$(readlink -f "$bin")
+  [[ $exe == *" (deleted)" || ($bin == /* && -n $exe && $bin != "$exe") ]] && stale=true
   # A restart leaves one pre-created session, so with one there's nothing to free.
-  (($(pgrep -c -P "$main") > 1)) || return 0
+  [[ $stale == true ]] || (($(pgrep -c -P "$main") > 1)) || return 0
   dir=$(tr '\0' '\n' <"/proc/$main/environ" | sed -n 's/^CLAUDE_CONFIG_DIR=//p')
   dir="${dir:-$HOME/.claude}/projects"
   [[ -d $dir ]] || return 0
@@ -1267,7 +1417,11 @@ cmd_reap() {
     ((${up:-0} > 1)) || return 0
     (($(stat_field "$top" 20) - $(stat_field "$up" 20) <= grace)) || return 0
   done
-  log "remote: every session idle ${REMOTE_IDLE_MIN}m, restarting glitch-remote"
+  if [[ $stale == true ]]; then
+    log "remote: claude was updated (running ${exe}), restarting glitch-remote"
+  else
+    log "remote: every session idle ${REMOTE_IDLE_MIN}m, restarting glitch-remote"
+  fi
   systemctl --user restart glitch-remote.service
 }
 

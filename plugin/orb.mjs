@@ -11,6 +11,7 @@
 //                    tool <id> <cat>  a tool call went out (look, make, run, delegate)
 //                    end <id>         it came back
 //                    rest             the work is over: nothing is out any more
+//                    steer            the user spoke to the running turn: the eye glances up
 //                    ctx <0..1>       how full the context is (the tide, shown while working)
 //                    say <hz> <v>...  the loudness envelope of the line about to be spoken (v = 0..99)
 //                    hush             speech stopped early
@@ -240,6 +241,10 @@ export function createOrb(opts = {}) {
     case "turn":
       ticks = 0; edits = 0; moons = []; moonsBorn = 0; inflight = {}; pendingChars = 0; flash = 0
       scrollX = 0; scrollY = 0
+      break
+    case "steer":
+      lookUntil = clock + 0.8
+      lookAngle = -Math.PI / 2
       break
     case "rest":
       inflight = {}
