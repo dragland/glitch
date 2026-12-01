@@ -36,7 +36,7 @@ Events. Each carries its "type". bin/glitch writes all but `turn` and `hello`.
            ("running journalctl", "thinking", "waiting for the last request", "didn't
            catch that", "cancelled"); detail: for logs
   signal   {line}         an orb.events line (plugin/orb.mjs) other than "say"; "turn" starts
-                          a phone turn, "rest" ends its work, "heard" marks words said mid-turn
+                          a phone turn, "rest" ends its work, "steer" marks words said mid-turn
   heard    {text}         a phone turn started on this text
   clip     {id, url, kind, ms, env, with, delay, approve}  see Clips; this server adds url
   reply    {summary, body, speech}  summary: the spoken line, the one that would be spoken,
@@ -46,13 +46,14 @@ Events. Each carries its "type". bin/glitch writes all but `turn` and `hello`.
            during a turn. text is at most 400 characters, plus "…" when cut. kind is one of:
              think  a thought (a summary of the agent's reasoning)
              note   a message it wrote that wasn't the reply
-             heard  what the user said mid-turn, which the turn took
+             steer  what the user said to the running turn (it reads it at its next tool
+                    call or as it stops; if it has finished, the words run as the next turn)
              zh     a sentence being muttered in Mandarin. text is the sentence in
                     English, zh the line, clip the id of its mutter clip, and ruby the
                     text the voice read as [text, pinyin] pairs: one character with
                     its reading, or a run of other text with "". ruby is [] when the
                     voice left none.
-           A `heard`, a `fresh` or a "turn" signal ends the list. This server keeps the
+           A `heard` event, a `fresh` event or a "turn" signal ends the list. This server keeps the
            last TRACE_KEPT for hello.
   approve  {id, ask, label, short, cut, oneline, timeout, left}
            ask: the question to show.
@@ -124,7 +125,8 @@ HTML page's inline <style> and <script> blocks.
   POST /api/push        {endpoint} stores this device's subscription (null forgets it); 422
                         for an endpoint outside PUSH_HOSTS, or with no VAPID key
   POST /api/talk        a recording (Content-Type one of AUDIO, up to 50 MiB) -> {outcome}:
-                        turn, fresh ("new chat" alone), empty (nothing heard) or error;
+                        turn, steered (taken by the running turn), fresh ("new chat" alone),
+                        empty (nothing heard) or error;
                         415 type, 413 empty or too big, 422 undecodable, 500 transcription failed.
                         Runs `glitch _heard <ms of audio>` with the transcript on stdin; the
                         last word it prints is the outcome.

@@ -67,6 +67,7 @@ sudo pacman -R ydotool && sudo rm /etc/udev/rules.d/70-uinput.rules /etc/modules
 | Super+Alt+Backspace | cancel the recording, the turn and the speech |
 
 - A tap while glitch is talking quiets it
+- Talk while Claude works and your words join the running turn; it reads them at its next step. Speech from the other side (phone or desk) waits for the turn to end, as does everything with Codex
 - "new task, …" starts a fresh session by voice
 - For 15 minutes after a turn, the next Super+D continues that session (`RESUME_WINDOW`) and the reply card stays on screen (`CARD_SECONDS`; 0 shows no card)
 - The agent runs the way `omarchy-agent` runs it: Claude in auto mode, Codex with `--approve-for-me`
@@ -89,7 +90,7 @@ With `REMOTE=1` and a re-run of `install.sh`, this machine shows up in the Claud
 - Sessions started there run in `WORKDIR` (`~/Work`) with Claude in Chrome
 - `REMOTE_PERMISSION_MODE` sets their permission mode. The default, `auto`, has Claude judge each action itself. `bypassPermissions` skips every check, so set it only if anyone who can reach your claude.ai account may do anything on this machine. Restart `glitch-remote` after changing it.
 - The first install asks you to run `claude remote-control` once in `WORKDIR` to accept its prompts
-- After an hour with no Claude activity (`REMOTE_IDLE_MIN`), the server restarts to free its sessions. The next message brings a session back with its context.
+- After an hour with no Claude activity (`REMOTE_IDLE_MIN`), the server restarts to free its sessions, and once Claude has been updated, to run the new version. The next message brings a session back with its context.
 - Anyone signed into your claude.ai account can drive these sessions, so turn on Require trusted devices at claude.ai/settings/account
 - glitch's own voice turns don't appear there
 
