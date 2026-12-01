@@ -92,11 +92,11 @@ _inject)
   # end a run of steers; this one counts per turn.
   [[ ${2:-} == --stop ]] && ((stops >= 5)) && exit 0
   # Claude swaps an additionalContext over 10,000 characters for a stub.
-  said=$(inbox_take 9000)
+  said=$(inbox_take 9900)
   [[ -n $said ]] || exit 0
   [[ ${2:-} == --stop ]] && printf '%s' $((stops + 1)) >"$RT/stops"
   # A Stop block's reason is the agent's next prompt. jq -R replaces bytes that aren't UTF-8.
-  printf '%s' "$said" | jq -Rsc --arg stop "${2:-}" --arg event "$event" '"The user just said, mid-turn: " + .[0:9000] |
+  printf '%s' "$said" | jq -Rsc --arg stop "${2:-}" --arg event "$event" '"The user just said, mid-turn: " + .[0:9900] |
     if $stop == "--stop" then {decision: "block", reason: .}
     else {hookSpecificOutput: {hookEventName: $event, additionalContext: .}} end'
   exit 0
@@ -834,7 +834,7 @@ heard() {
     return
   fi
   # Until the fresh session starts, what's said next belongs to it, not the running turn.
-  [[ $fresh == true ]] && touch "$RT/fresh.queued"
+  [[ $fresh == true ]] && printf '%s' "$PORTAL" >"$RT/fresh.queued"
   setsid "$0" _turn "$fresh" "$speech" <<<"$text" >/dev/null 2>&1 8>&- &
   if [[ -z $text ]]; then echo fresh; else echo turn; fi
 }
@@ -859,7 +859,7 @@ settle() {
 # turns queue as before.
 steer() {
   local portal pid
-  [[ ! -e $RT/fresh.queued && $(agent_name) == claude ]] || return 1
+  [[ $(cat "$RT/fresh.queued" 2>/dev/null) != "$PORTAL" && $(agent_name) == claude ]] || return 1
   {
     flock 7 && read -r portal pid <"$RT/turn.portal" && [[ $portal == "$PORTAL" ]] &&
       kill -0 "$pid" && [[ ! -e $RT/cancel.$pid ]] && printf '%s\n' "${1//$'\n'/ }" >>"$RT/inbox"
@@ -877,7 +877,9 @@ steer() {
 turn_exit() {
   local left
   left=$(inbox_take 0 "$RT/turn.portal")
-  [[ -n $left && ! -e $RT/cancel.$$ ]] || return 0
+  [[ -e $RT/cancel.$$ ]] && left=""
+  rm -f "$RT/cancel.$$"
+  [[ -n $left ]] || return 0
   log "turn: running what was said after the agent finished"
   setsid "$0" _turn false <<<"$left" >/dev/null 2>&1 7>&- 8>&- 9>&- &
 }
@@ -942,7 +944,8 @@ cmd_turn() {
   fi
   trap turn_exit EXIT
   # An inbox here is a dead turn's (killed before turn_exit ran): not for this one.
-  [[ -n $(inbox_take 0 "$RT/fresh.queued" "$RT/stops") ]] && log "turn: dropped words left by a dead turn"
+  [[ -n $(inbox_take 0 "$RT/stops") ]] && log "turn: dropped words left by a dead turn"
+  [[ $fresh == true ]] && rm -f "$RT/fresh.queued"
   write_atomic "$RT/turn.portal" "$PORTAL $$"
   echo $$ >"$RT/turn.pid"
   [[ $fresh == true ]] && forget_session
@@ -1026,7 +1029,7 @@ cmd_turn() {
     say) say=$rest replied=true ;;
     result) result=$(jq -r . <<<"$rest") replied=true ;;
     error) failed=$rest replied=true ;;
-    limit) limit=$rest ;;
+    limit) limit=${rest:-?} ;;
     exit) exit_code=$rest ;;
     esac
   done < <(turn_message "$text" "${SID:+$prev}" | run_agent "$agent" "$SID")
@@ -1094,6 +1097,11 @@ cmd_turn() {
   fi
   # A reply that lands while the user records waits for them, so it is still heard.
   while recording && ((EPOCHSECONDS - started < TURN_TIMEOUT + RECORD_LIMIT)); do sleep 0.2; done
+  if [[ -e $RT/cancel.$$ ]]; then
+    log "reply cancelled"
+    expire_later
+    exit 0
+  fi
   set_state "$state" "$say"
   (
     timeout 5 tail -s 0.05 --pid="$decide_pid" -f /dev/null 2>/dev/null
@@ -1375,7 +1383,9 @@ cmd_cancel() {
     rm -f "$RT/recording" "$RT/force-new"
   fi
   owner=$(turn_portal)
-  # Words said to the turn being cancelled go with it (turn_exit drops any said meanwhile).
+  # The mark stops steering, drops the turn's leftover words and silences a reply still
+  # waiting on a recording; the turn removes it as it exits.
+  { read -r _ pid <"$RT/turn.portal" && kill -0 "$pid" && touch "$RT/cancel.$pid"; } 2>/dev/null
   inbox_take 0 >/dev/null
   hush
   pid=$(cat "$RT/turn.pid" 2>/dev/null)
@@ -1385,7 +1395,6 @@ cmd_cancel() {
     pkill -INT -s "$pid" -x claude 2>/dev/null
     for _ in 1 2 3 4 5 6; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
     pkill -TERM -s "$pid" 2>/dev/null
-    rm -f "$RT/cancel.$pid"
     exec 9>"$RT/turn.lock"
     flock -w 2 9 || return 0
     PORTAL=${owner:-$PORTAL} ev rest
