@@ -292,8 +292,12 @@ reactions() {
 # shellcheck disable=SC2016 # jq, not bash
 reaction() { reactions 'getpath($k | split(".")) // .mood.calm' --arg k "$1" || echo null; }
 
+# A user's voice-prompt.md replaces the default; voice-mechanics.md, how glitch runs the
+# agent, always follows it.
 voice_prompt() {
   if [[ -f $USER_CONF/voice-prompt.md ]]; then cat "$USER_CONF/voice-prompt.md"; else cat "$GLITCH_HOME/config/voice-prompt.md"; fi
+  printf '\n'
+  cat "$GLITCH_HOME/config/voice-mechanics.md"
 }
 
 cue() {

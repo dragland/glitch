@@ -75,7 +75,7 @@ sudo pacman -R ydotool && sudo rm /etc/udev/rules.d/70-uinput.rules /etc/modules
 
 ## Settings
 
-Defaults are in [config/glitch.conf](config/glitch.conf); override them in `~/.config/glitch/glitch.conf`. Your own `reactions.json` there merges over the default, and your own `voice-prompt.md` replaces it (a session reads it when it starts, so try it with Super+Alt+D).
+Defaults are in [config/glitch.conf](config/glitch.conf); override them in `~/.config/glitch/glitch.conf`. Your own `reactions.json` there merges over the default, and your own `voice-prompt.md` replaces it, while [config/voice-mechanics.md](config/voice-mechanics.md), how glitch runs the agent, is always added (a session reads it when it starts, so try it with Super+Alt+D).
 
 Three parts are off until you turn them on.
 
@@ -143,7 +143,7 @@ glitch/
 │   ├── portal         # The phone portal's HTTPS server
 │   ├── preview        # Cycles orb styles while you tune reactions.json
 │   └── desktop-root   # Desktop control's root half
-├── config/            # Defaults: glitch.conf, reactions.json, voice-prompt.md, desktop.md
+├── config/            # Defaults: glitch.conf, reactions.json, voice-prompt.md, voice-mechanics.md, desktop.md
 ├── systemd/           # User units: glitch-mind, glitch-remote, glitch-portal
 ├── hypr/glitch.lua    # Key bindings
 ├── manifest.json      # Omarchy shell plugin manifest
