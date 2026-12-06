@@ -1,5 +1,5 @@
 [Unit]
-Description=glitch remote: restart the server once every session is idle
+Description=glitch remote: archive day-old sessions, restart the server once every session is idle
 
 [Service]
 Type=oneshot
