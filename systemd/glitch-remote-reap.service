@@ -1,6 +1,9 @@
 [Unit]
-Description=glitch remote: restart the server once every session is idle
+Description=glitch remote: archive long-idle sessions, restart the server once every session is idle
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/glitch _reap
+# A oneshot has no start timeout by default, so a stuck run (paging, archiving or the
+# restart) would block every later run.
+TimeoutStartSec=5min

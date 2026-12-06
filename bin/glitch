@@ -1377,16 +1377,55 @@ cmd_cancel() {
   REACTION=$(reaction mood.unsure) set_state idle cancelled cancelled
 }
 
-# glitch-remote keeps every session it spawned (~650 MB with its MCP servers, and
-# one of 32 slots) until it restarts, since Claude parks only claude.ai project
-# threads. A restarted server respawns a session with its context on the next
-# message, but drops a turn left waiting with no process (an unanswered
-# question, a /loop).
+# The Claude app refuses new sessions once this machine's remote-control environment
+# holds 32 unarchived ones. A restarted server revives that environment
+# (bridge-pointer.json), so only archiving frees them.
+remote_archive() {
+  local main=$1 home=$2 pointer env keep org tok cutoff page next after="" ids id n=0 failed=0
+  pointer=$(jq -r --argjson p "$main" 'select(.pid == $p) | input_filename' "$home"/projects/*/bridge-pointer.json 2>/dev/null | head -1)
+  [[ -n $pointer ]] || { echo "remote archive: no bridge-pointer.json for pid $main" >&2; return 0; }
+  { read -r env; read -r keep; read -r org; } < <(jq -r '.environmentId // "", .sessionId // "", .organizationUuid // ""' "$pointer")
+  tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$home/.credentials.json" 2>/dev/null)
+  [[ -n $env && -n $org && -n $tok ]] || { echo "remote archive: no environment, organization or token" >&2; return 0; }
+  # The token goes on stdin because every local process can read argv.
+  api() {
+    curl -sSf --max-time 15 -H @- -H "anthropic-version: 2023-06-01" -H "anthropic-beta: ccr-byoc-2025-07-29" \
+      -H "x-organization-uuid: $org" "$@" <<<"Authorization: Bearer $tok"
+  }
+  cutoff=$(date -u -d "-$REMOTE_ARCHIVE_HOURS hours" +%Y-%m-%dT%H:%M:%S)
+  while page=$(api "https://api.anthropic.com/v1/sessions?beta=true&limit=100${after:+&after_id=$after}"); do
+    ids=$(jq -r --arg env "$env" --arg keep "$keep" --arg cutoff "$cutoff" '.data[]
+      | select(.environment_id == $env and .id != $keep and .session_status == "idle"
+          and (.updated_at | type) == "string" and .updated_at[:19] < $cutoff
+          and (.id | test("^session_[A-Za-z0-9]+$"))) | .id' <<<"$page") || break
+    for id in $ids; do
+      if api -X POST -H 'content-type: application/json' -d '{}' -o /dev/null "https://api.anthropic.com/v1/sessions/$id/archive"; then
+        ((++n))
+      else
+        ((++failed))
+      fi
+    done
+    next=$(jq -r 'select(.has_more == true) | .last_id // empty' <<<"$page")
+    [[ $next =~ ^session_[A-Za-z0-9]+$ && $next != "$after" ]] || break
+    after=$next
+  done
+  ((n == 0)) || log "remote: archived $n session(s) idle over ${REMOTE_ARCHIVE_HOURS}h"
+  ((failed == 0)) || echo "remote archive: $failed session(s) failed to archive" >&2
+}
+
+# glitch-remote keeps every session it spawned (~650 MB with its MCP servers) running
+# until it restarts, since Claude parks only claude.ai project threads. A restarted
+# server respawns a session with its context on the next message, but drops a turn
+# left waiting with no process (an unanswered question, a /loop).
 cmd_reap() {
-  local main dir recent p top up grace procs exe bin stale=false
+  local main home dir recent p top up grace procs exe bin stale=false
   [[ $REMOTE_IDLE_MIN =~ ^[1-9][0-9]*$ ]] || { echo "REMOTE_IDLE_MIN must be a positive number" >&2; return 1; }
+  [[ $REMOTE_ARCHIVE_HOURS =~ ^(0|[1-9][0-9]*)$ ]] || { echo "REMOTE_ARCHIVE_HOURS must be a number" >&2; return 1; }
   main=$(systemctl --user show -p MainPID --value glitch-remote.service)
   ((${main:-0} > 0)) || return 0
+  home=$(tr '\0' '\n' <"/proc/$main/environ" | sed -n 's/^CLAUDE_CONFIG_DIR=//p')
+  home=${home:-$HOME/.claude}
+  ((REMOTE_ARCHIVE_HOURS == 0)) || remote_archive "$main" "$home"
   # After a claude update, a package manager has deleted the running binary, or mise has
   # pointed the path it started from (installs/claude/latest/claude) at a new version.
   exe=$(readlink "/proc/$main/exe")
@@ -1395,8 +1434,7 @@ cmd_reap() {
   [[ $exe == *" (deleted)" || ($bin == /* && -n $exe && $bin != "$exe") ]] && stale=true
   # A restart leaves one pre-created session, so with one there's nothing to free.
   [[ $stale == true ]] || (($(pgrep -c -P "$main") > 1)) || return 0
-  dir=$(tr '\0' '\n' <"/proc/$main/environ" | sed -n 's/^CLAUDE_CONFIG_DIR=//p')
-  dir="${dir:-$HOME/.claude}/projects"
+  dir=$home/projects
   [[ -d $dir ]] || return 0
   recent=$(find "$dir" -name '*.jsonl' -mmin -"$REMOTE_IDLE_MIN" -print -quit) || return 1
   [[ -z $recent ]] || return 0

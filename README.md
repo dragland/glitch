@@ -91,6 +91,7 @@ With `REMOTE=1` and a re-run of `install.sh`, this machine shows up in the Claud
 - `REMOTE_PERMISSION_MODE` sets their permission mode. The default, `auto`, has Claude judge each action itself. `bypassPermissions` skips every check, so set it only if anyone who can reach your claude.ai account may do anything on this machine. Restart `glitch-remote` after changing it.
 - The first install asks you to run `claude remote-control` once in `WORKDIR` to accept its prompts
 - After an hour with no Claude activity (`REMOTE_IDLE_MIN`), the server restarts to free its sessions, and once Claude has been updated, to run the new version. The next message brings a session back with its context.
+- glitch archives sessions idle for a day (`REMOTE_ARCHIVE_HOURS`), so they don't fill the app's limit of 32. Archived sessions stay readable in the app.
 - Anyone signed into your claude.ai account can drive these sessions, so turn on Require trusted devices at claude.ai/settings/account
 - glitch's own voice turns don't appear there
 
