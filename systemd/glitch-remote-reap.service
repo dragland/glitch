@@ -1,6 +1,8 @@
 [Unit]
-Description=glitch remote: archive day-old sessions, restart the server once every session is idle
+Description=glitch remote: archive long-idle sessions, restart the server once every session is idle
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/glitch _reap
+# One run lists and archives over the network; a hung API must not block later runs.
+TimeoutStartSec=5min
