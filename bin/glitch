@@ -1377,10 +1377,9 @@ cmd_cancel() {
   REACTION=$(reaction mood.unsure) set_state idle cancelled cancelled
 }
 
-# The Claude app refuses new sessions once 32 unarchived ones belong to this machine's
-# remote-control environment. A restarted server revives that environment
-# (bridge-pointer.json), so only archiving frees those slots. The archive call is the
-# one Claude's bridge makes; archived sessions stay readable in the app.
+# The Claude app refuses new sessions once this machine's remote-control environment
+# holds 32 unarchived ones. A restarted server revives that environment
+# (bridge-pointer.json), so only archiving frees them.
 remote_archive() {
   local main=$1 home=$2 pointer env keep org tok cutoff page next after="" ids id n=0 failed=0
   pointer=$(jq -r --argjson p "$main" 'select(.pid == $p) | input_filename' "$home"/projects/*/bridge-pointer.json 2>/dev/null | head -1)
@@ -1388,7 +1387,7 @@ remote_archive() {
   { read -r env; read -r keep; read -r org; } < <(jq -r '.environmentId // "", .sessionId // "", .organizationUuid // ""' "$pointer")
   tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$home/.credentials.json" 2>/dev/null)
   [[ -n $env && -n $org && -n $tok ]] || { echo "remote archive: no environment, organization or token" >&2; return 0; }
-  # The token goes in on stdin, not argv, where any local process could read it.
+  # The token goes on stdin because every local process can read argv.
   api() {
     curl -sSf --max-time 15 -H @- -H "anthropic-version: 2023-06-01" -H "anthropic-beta: ccr-byoc-2025-07-29" \
       -H "x-organization-uuid: $org" "$@" <<<"Authorization: Bearer $tok"
@@ -1415,10 +1414,9 @@ remote_archive() {
 }
 
 # glitch-remote keeps every session it spawned (~650 MB with its MCP servers) running
-# until it restarts, since Claude parks only claude.ai project
-# threads. A restarted server respawns a session with its context on the next
-# message, but drops a turn left waiting with no process (an unanswered
-# question, a /loop).
+# until it restarts, since Claude parks only claude.ai project threads. A restarted
+# server respawns a session with its context on the next message, but drops a turn
+# left waiting with no process (an unanswered question, a /loop).
 cmd_reap() {
   local main home dir recent p top up grace procs exe bin stale=false
   [[ $REMOTE_IDLE_MIN =~ ^[1-9][0-9]*$ ]] || { echo "REMOTE_IDLE_MIN must be a positive number" >&2; return 1; }
